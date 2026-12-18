@@ -78,6 +78,10 @@ local by_extension = {
   md       = function() vim.cmd('MarkdownPreview') end,
   markdown = function() vim.cmd('MarkdownPreview') end,
 
+  -- The browser is the renderer html was written for, same reasoning as pdf.
+  html = open_external,
+  htm  = open_external,
+
   docx = open_external,
   pptx = open_external,
   png  = open_external,
@@ -89,7 +93,7 @@ local by_extension = {
 
 -- Opening a binary in nvim dumps raw bytes into the buffer. VSCode never shows
 -- you those, so intercept the read and route straight to the previewer instead.
--- Text-ish formats (csv, tsv, md, svg) are deliberately absent: those belong in nvim.
+-- Text-ish formats (csv, tsv, md, svg, html) are deliberately absent: those belong in nvim.
 vim.api.nvim_create_autocmd('BufReadCmd', {
   pattern = {
     '*.pdf', '*.PDF',

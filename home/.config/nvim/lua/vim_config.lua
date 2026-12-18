@@ -10,4 +10,5 @@ o.clipboard = 'unnamedplus'    -- share the system clipboard
 o.scrolloff = 16               -- keep cursor away from the screen edge
 o.undofile = true              -- persistent undo across sessions
 o.mouse = ''                   -- no mouse in nvim; also lets Herdr keep host mouse capture off so Escape isn't swallowed
-
+o.winborder = 'rounded'        -- floats need a visible edge; borderless hover smears into the buffer
+o.completeopt = { 'menuone', 'noselect', 'popup', 'fuzzy' }  -- menu even for one match, nothing picked until i ask, docs beside it

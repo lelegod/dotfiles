@@ -1,0 +1,279 @@
+#!/usr/bin/env bash
+# Interactive picker over herdr sessions, styled after Claude Code's own
+# prompts (bordered box, pointer + marker rows) with real vim modes:
+# NORMAL (hjkl movement, letters are actions) and SEARCH (/ or i to type,
+# esc back). Stop/delete/select-all never leave this screen — they run via
+# fzf's reload/execute-silent and log into the box below the list instead
+# of printing to the raw terminal. Only attach and create hand off the
+# whole terminal, since that's what attaching actually means.
+set -euo pipefail
+
+self="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/$(basename "${BASH_SOURCE[0]}")"
+
+# Claude Code's own CLI palette: terracotta accent (#D97757) for prompts/
+# pointers, dim gray for secondary log lines, green/red for outcomes.
+c_accent=$'\033[1;38;2;217;119;87m'
+c_dim=$'\033[2;38;5;245m'
+c_green=$'\033[32m'
+c_red=$'\033[31m'
+c_reset=$'\033[0m'
+
+is_running() {
+  herdr session list --json | jq -r --arg n "$1" '.sessions[] | select(.name==$n) | .running'
+}
+
+# name<TAB>running<TAB>status<TAB>cwd for every session except the one we're
+# running from (HERDR_SESSION), one line per session.
+rows() {
+  local cur="${HERDR_SESSION:-}"
+  herdr session list --json | jq -r --arg cur "$cur" '
+    .sessions[] | select(.name != $cur) | [.name, (.running|tostring)] | @tsv
+  ' | while IFS=$'\t' read -r name running; do
+    local status cwd snap
+    if [ "$running" = "true" ]; then
+      snap=$(herdr --session "$name" api snapshot 2>/dev/null || true)
+      status=$(printf '%s' "$snap" | jq -r '.result.snapshot.workspaces[0].agent_status // empty' 2>/dev/null || true)
+      cwd=$(printf '%s' "$snap" | jq -r '.result.snapshot.panes[0].cwd // empty' 2>/dev/null || true)
+      [ -z "$status" ] && status="unknown"
+      cwd=${cwd/#$HOME/\~}
+    else
+      status="stopped"
+      cwd=""
+    fi
+    printf '%-28s %-10s %s\n' "$name" "$status" "$cwd"
+  done
+}
+
+# Extract session names (first column) from one or more selected row lines.
+names_from_rows() {
+  local raw
+  for raw in "$@"; do
+    awk '{print $1}' <<<"$raw"
+  done
+}
+
+# Detail shown in fzf's preview pane for the currently highlighted row —
+# used only by the standalone `preview` subcommand for debugging; the
+# manager itself uses the preview pane as the activity log instead.
+preview() {
+  local raw="$1" name running snap
+  name=$(awk '{print $1}' <<<"$raw")
+  running=$(is_running "$name")
+  if [ "$running" != "true" ]; then
+    printf '%s — stopped\n' "$name"
+    return 0
+  fi
+  snap=$(herdr --session "$name" api snapshot 2>/dev/null || true)
+  if [ -z "$snap" ]; then
+    printf '%s — no live data yet\n' "$name"
+    return 0
+  fi
+  printf '%s' "$snap" | jq -r '
+    (.result.snapshot // {}) as $s |
+    "\($s.workspaces[0].label // "?") — \($s.workspaces[0].agent_status // "unknown") · \($s.workspaces[0].pane_count // 0) panes",
+    "",
+    (($s.tabs // [])[] | "tab \(.number) \"\(.label)\"  \(.agent_status)")
+  ' 2>/dev/null || printf '%s — status unavailable\n' "$name"
+}
+
+# Appends a Claude-Code-style "Running: ..." + per-item result block to the
+# activity log. $1 = logfile, $2 = verb ("stop"/"delete"), remaining = names.
+log_action() {
+  local logfile="$1" verb="$2"; shift 2
+  local names=("$@")
+  [ ${#names[@]} -eq 0 ] && return 0
+  local joined="" name
+  for name in "${names[@]}"; do
+    if [ -z "$joined" ]; then joined="$name"; else joined="$joined, $name"; fi
+  done
+  printf '%sRunning: %s %s%s\n' "$c_dim" "$verb" "$joined" "$c_reset" >> "$logfile"
+}
+
+do_stop() {
+  local logfile="$1"; shift
+  local names=(); mapfile -t names < <(names_from_rows "$@")
+  [ ${#names[@]} -eq 0 ] && return 0
+  log_action "$logfile" stop "${names[@]}"
+  local name
+  for name in "${names[@]}"; do
+    if [ "$(is_running "$name")" != "true" ]; then
+      printf '  %s• %s already stopped%s\n' "$c_dim" "$name" "$c_reset" >> "$logfile"
+    elif herdr session stop "$name" >/dev/null 2>&1; then
+      printf '  %s✓%s stopped %s\n' "$c_green" "$c_reset" "$name" >> "$logfile"
+    else
+      printf '  %s✗ failed to stop %s%s\n' "$c_red" "$name" "$c_reset" >> "$logfile"
+    fi
+  done
+}
+
+do_delete() {
+  local logfile="$1"; shift
+  local names=(); mapfile -t names < <(names_from_rows "$@")
+  [ ${#names[@]} -eq 0 ] && return 0
+  log_action "$logfile" delete "${names[@]}"
+  local name
+  for name in "${names[@]}"; do
+    if [ "$(is_running "$name")" = "true" ] && ! herdr session stop "$name" >/dev/null 2>&1; then
+      printf '  %s✗ failed to stop %s before delete%s\n' "$c_red" "$name" "$c_reset" >> "$logfile"
+      continue
+    fi
+    if herdr session delete "$name" >/dev/null 2>&1; then
+      printf '  %s✓%s deleted %s\n' "$c_green" "$c_reset" "$name" >> "$logfile"
+    else
+      printf '  %s✗ failed to delete %s%s\n' "$c_red" "$name" "$c_reset" >> "$logfile"
+    fi
+  done
+}
+
+# Delete is two-step: d arms a pending delete (names captured into
+# $pending at that moment, so moving the cursor afterwards can't change the
+# target) and swaps the prompt to a y/n question; y confirms, n/esc or any
+# other typed key cancels. Each helper prints fzf actions for `transform`.
+# $confirm_keys is every NORMAL-mode key except y/n, unbound while armed.
+arm_delete() {
+  local pending="$1" confirm_keys="$2"; shift 2
+  local names=(); mapfile -t names < <(names_from_rows "$@")
+  [ ${#names[@]} -eq 0 ] && return 0
+  printf '%s\n' "${names[@]}" > "$pending"
+  local joined="" name
+  for name in "${names[@]}"; do
+    if [ -z "$joined" ]; then joined="$name"; else joined="$joined, $name"; fi
+  done
+  printf 'unbind(%s)+change-prompt:Delete %s? y/n› ' "$confirm_keys" "$joined"
+}
+
+# Prints the actions that leave the armed state and return to NORMAL.
+disarm() {
+  rm -f "$1"
+  printf 'rebind(%s)+change-prompt(NORMAL› )' "$2"
+}
+
+confirm_delete() {
+  local pending="$1" logfile="$2" confirm_keys="$3"
+  [ -s "$pending" ] || return 0
+  local names=(); mapfile -t names < "$pending"
+  do_delete "$logfile" "${names[@]}"
+  disarm "$pending" "$confirm_keys"
+  printf '+refresh-preview+reload("%s" rows)' "$self"
+}
+
+# Cancels an armed delete; prints nothing when none is armed, so n and the
+# change event keep their normal meaning.
+cancel_delete() {
+  local pending="$1" logfile="$2" confirm_keys="$3"
+  [ -s "$pending" ] || return 0
+  printf '%sCancelled delete.%s\n' "$c_dim" "$c_reset" >> "$logfile"
+  disarm "$pending" "$confirm_keys"
+  printf '+clear-query+refresh-preview'
+}
+
+# n answers "no" while a delete is armed, otherwise it creates a session.
+key_n() {
+  if [ -s "$1" ]; then cancel_delete "$@"; else printf 'print(__HERDR_CREATE__)+accept'; fi
+}
+
+# Runs a foreground herdr command that takes over the terminal (attach or
+# create); on failure, prints a hint instead of letting the manager exit.
+run_takeover() {
+  local logfile="$1" desc="$2"; shift 2
+  printf '%sRunning: %s%s\n' "$c_dim" "$desc" "$c_reset" >> "$logfile"
+  local status=0
+  "$@" || status=$?
+  if [ "$status" -ne 0 ]; then
+    printf '  %s✗ failed to %s (exit %s)%s — if herdr said nested sessions are disabled, set [experimental] allow_nested = true in ~/.config/herdr/config.toml.\n' "$c_red" "$desc" "$status" "$c_reset" >> "$logfile"
+  else
+    printf '  %s✓%s %s\n' "$c_green" "$c_reset" "$desc" >> "$logfile"
+  fi
+}
+
+main() {
+  local logfile
+  logfile=$(mktemp -t herdr-manager)
+  local pending="${logfile}.pending"
+  trap "rm -f '$logfile' '$pending'" EXIT
+
+  # Keys that mean something in NORMAL mode and get unbound (falling back
+  # to plain character insertion) while typing a search query.
+  local action_keys="j,k,g,G,a,A,x,d,n,q,i,/,space"
+  local ignore_keys="b,c,e,f,h,l,m,o,p,r,s,t,u,v,w,y,z"
+  local normal_keys="${action_keys},${ignore_keys}"
+  local confirm_keys="j,k,g,G,a,A,x,d,q,i,/,space,enter,${ignore_keys/y,/}"
+
+  while true; do
+    local data
+    data=$(rows)
+    if [ -z "$data" ]; then
+      echo "No other herdr sessions."
+      return 0
+    fi
+
+    local fzf_args=(
+      --multi
+      --layout reverse
+      --info inline-right
+      --border rounded
+      --border-label " Manage herdr sessions "
+      --track
+      --id-nth 1
+      --pointer "❯"
+      --marker "◉"
+      --prompt "NORMAL› "
+      --color "pointer:#D97757:bold,marker:#D97757:bold,prompt:#D97757:bold,label:#D97757:bold,header:#8a8a8a,info:#8a8a8a,fg+:bold,border:#4b4b4b"
+      --header "j/k move · g/G top/bottom · space select · a all · A none · x stop · d delete (y/n) · n create · enter attach · / or i search · esc normal · q quit"
+      --preview "[ -s ${logfile} ] && tail -n 8 ${logfile} || echo \"no actions yet\""
+      --preview-window "down,8"
+      --bind "j:down,k:up,g:first,G:last"
+      --bind "space:toggle"
+      --bind "a:select-all"
+      --bind "A:deselect-all"
+      --bind "tab:ignore"
+      --bind "${ignore_keys}:ignore"
+      --bind "x:execute-silent(\"$self\" do-stop \"$logfile\" {+})+refresh-preview+reload(\"$self\" rows)"
+      --bind "d:transform(\"$self\" arm-delete \"$pending\" \"$confirm_keys\" {+})"
+      --bind "y:transform(\"$self\" confirm-delete \"$pending\" \"$logfile\" \"$confirm_keys\")"
+      --bind "n:transform(\"$self\" key-n \"$pending\" \"$logfile\" \"$confirm_keys\")"
+      --bind "change:transform(\"$self\" cancel-delete \"$pending\" \"$logfile\" \"$confirm_keys\")"
+      --bind "q:abort"
+      --bind "/,i:unbind(${normal_keys})+change-prompt(SEARCH› )"
+      --bind "esc:transform(\"$self\" cancel-delete \"$pending\" \"$logfile\" \"$confirm_keys\")+rebind(${normal_keys})+clear-query+change-prompt(NORMAL› )"
+    )
+
+    local result
+    if ! result=$(printf '%s\n' "$data" | fzf "${fzf_args[@]}"); then
+      return 0
+    fi
+
+    local first_line
+    first_line=$(head -n1 <<<"$result")
+
+    if [ "$first_line" = "__HERDR_CREATE__" ]; then
+      printf 'New session name: '
+      local new_name
+      read -r new_name
+      if [ -z "${new_name// /}" ]; then
+        printf '%sCancelled — no name given.%s\n' "$c_dim" "$c_reset" >> "$logfile"
+      else
+        run_takeover "$logfile" "create $new_name" herdr --session "$new_name"
+      fi
+      continue
+    fi
+
+    # Plain enter: attach to the first selected (or highlighted) row.
+    local target
+    target=$(names_from_rows "$result" | head -n1)
+    [ -z "$target" ] && continue
+    run_takeover "$logfile" "attach to $target" herdr session attach "$target"
+  done
+}
+
+case "${1:-}" in
+  rows) rows ;;
+  preview) preview "${2:-}" ;;
+  do-stop) shift; do_stop "$@" ;;
+  do-delete) shift; do_delete "$@" ;;
+  arm-delete) shift; arm_delete "$@" ;;
+  confirm-delete) shift; confirm_delete "$@" ;;
+  cancel-delete) shift; cancel_delete "$@" ;;
+  key-n) shift; key_n "$@" ;;
+  *) main ;;
+esac

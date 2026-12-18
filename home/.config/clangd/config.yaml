@@ -1,0 +1,5 @@
+# parse C++ the way `g++` (aliased to Homebrew's g++-16) compiles it, so
+# GCC-only headers like bits/stdc++.h resolve. this applies to every file,
+# including projects whose compile_commands.json names clang.
+CompileFlags:
+  Compiler: /opt/homebrew/bin/g++-16
