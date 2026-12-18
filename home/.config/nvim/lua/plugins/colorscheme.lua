@@ -1,40 +1,35 @@
 return {
   {
-    'folke/tokyonight.nvim',
+    -- carbonfox, from the nightfox family: the same scheme wezterm runs, so the
+    -- editor has no seam against the terminal
+    'EdenEast/nightfox.nvim',
     lazy = false,
     priority = 1000,
     config = function()
-      require('tokyonight').setup({
-        style = 'night',
-        -- Opaque on purpose: wezterm runs the same palette, so letting nvim paint
-        -- its own background costs nothing and keeps every bg-based highlight intact
-        transparent = false,
-        styles = {
-          comments = { italic = false },
-          keywords = { italic = false },
+      require('nightfox').setup({
+        palettes = {
+          carbonfox = {
+            -- The stock comment (#6e6f70) is 3.6:1 against the #161616 background, under
+            -- the 4.5:1 readability floor. This is the dimmest grey in carbonfox's own
+            -- fg3 family that clears it, at 4.8:1.
+            comment = '#828385',
+          },
         },
-        on_colors = function(colors)
-          -- The stock comment (#565f89) is 2.8:1 against this background, well under
-          -- the 4.5:1 readability floor. This is tokyonight-moon's fg_dark, at 5.2:1.
-          colors.comment = '#828bb8'
-        end,
-        on_highlights = function(hl, colors)
-          -- tokyonight's NormalFloat (#16161e) is 1.05:1 against Normal (#1a1b26), so a
-          -- float with no border is indistinguishable from the buffer under it. This is
-          -- background separation, not text contrast, so it is not held to the 4.5:1 floor.
-          -- Assigning .bg rather than replacing the group keeps each one's existing fg,
-          -- and the border and title share the body's bg so the frame reads as one surface.
-          local float_bg = '#0d0d14'
-          hl.NormalFloat.bg = float_bg
-          hl.FloatBorder.bg = float_bg
-          hl.FloatTitle.bg  = float_bg
-          -- Everything below is held to the same 4.5:1 floor as the comment above.
-          hl.LineNr = { fg = colors.comment }   -- stock #3b4261 is 1.7:1, near invisible
-          hl.SnacksPickerDir = { fg = colors.comment }  -- snacks defaults this to NonText, 2.6:1
-        end,
+        groups = {
+          carbonfox = {
+            -- Held to the same 4.5:1 floor as the comment above.
+            LineNr = { fg = 'palette.comment' },           -- stock fg3 #7b7c7e is 4.3:1
+            SnacksPickerDir = { fg = 'palette.comment' },  -- snacks defaults this to NonText, 2.4:1
+            -- NormalFloat is already darker than the buffer (bg0 #0c0c0c), but the border
+            -- and title sit on Normal's bg, so the frame reads as a lighter ring around the
+            -- body. Give them the body's bg so the whole float reads as one surface.
+            FloatBorder = { fg = 'palette.fg3', bg = 'palette.bg0' },
+            FloatTitle = { fg = 'palette.blue.bright', bg = 'palette.bg0' },
+          },
+        },
       })
 
-      vim.cmd('colorscheme tokyonight')
+      vim.cmd('colorscheme carbonfox')
     end,
   },
 }

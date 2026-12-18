@@ -16,3 +16,30 @@ copy_mode  = "prefix+y"  # herdr's copy-mode entry key; copy-mode's own internal
 [ui]
 # Agents panel order: explicit choice of "spaces" (grouped by space, the default) over "priority".
 agent_panel_sort = "spaces"
+
+[theme]
+# Carbonfox, to match wezterm and nvim. herdr has no carbonfox theme, so every
+# color token is overridden below; the base theme only fills tokens left unset.
+name = "vesper"
+
+[theme.custom]
+panel_bg    = "reset"    # use the terminal's own background, so the strip has no seam
+surface_dim = "#0c0c0c"
+surface0    = "#252525"  # inactive tabs
+surface1    = "#353535"
+overlay0    = "#6e6f70"
+overlay1    = "#7b7c7e"
+text        = "#f2f4f8"
+subtext0    = "#b6b8bb"
+# The active tab is drawn in the accent. A light neutral rather than a hue, so it
+# reads as "selected" at a glance without bringing back Tokyo Night's blue.
+accent      = "#dfdfe0"
+# Status colors from IBM Carbon, the palette carbonfox is built on. Carbonfox's own
+# ANSI yellow is teal (#08bdba), which would read as "done" rather than "waiting".
+red         = "#ee5396"
+green       = "#25be6a"
+yellow      = "#f1c21b"
+peach       = "#ff832b"
+blue        = "#78a9ff"
+teal        = "#3ddbd9"
+mauve       = "#be95ff"
